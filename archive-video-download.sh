@@ -757,6 +757,10 @@ def download_one(record, attempt=1):
                                     f"{bar}  "
                                     f"{fmt_size(current)}/{fmt_size(expected)}  "
                                     f"{fmt_size(int(speed))}/s  {eta}")
+                if expected and current >= expected:
+                    with active_lock:
+                        active.pop(slot, None)
+                    break
             except OSError:
                 pass
             time.sleep(1)
