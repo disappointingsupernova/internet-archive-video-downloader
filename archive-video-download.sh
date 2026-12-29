@@ -668,16 +668,19 @@ def download_one(record, attempt=1):
     # Random polite delay between 2-5s
     time.sleep(random.uniform(2, 5))
 
+    log(f"[DL]  {name}")
+
     result = subprocess.run(
         [
-            "curl", "--silent", "--show-error",
+            "curl",
+            "--silent", "--show-error",
             "--location",
             "--continue-at", "-",
             "--retry", "3",
             "--retry-delay", "5",
             "--connect-timeout", "30",
             "--max-time", "3600",
-            "--write-out", "%{http_code}",
+            "--write-out", "%{http_code} %{size_download} %{speed_download} %{time_total}",
             "--output", dest,
             url,
         ],
@@ -685,7 +688,20 @@ def download_one(record, attempt=1):
         text=True,
     )
 
-    http_code = result.stdout.strip().split("\n")[-1].strip()
+    last_line = result.stdout.strip().split("\n")[-1].strip()
+    parts = last_line.split()
+    http_code = parts[0] if parts else ""
+
+    if result.returncode == 0 and http_code in ("", "200", "206"):
+        try:
+            size_dl  = int(float(parts[1])) if len(parts) > 1 else 0
+            speed    = int(float(parts[2])) if len(parts) > 2 else 0
+            elapsed  = float(parts[3])      if len(parts) > 3 else 0
+            size_mb  = size_dl / 1_048_576
+            speed_mb = speed   / 1_048_576
+            log(f"[OK]  {name} ({size_mb:.1f} MB @ {speed_mb:.1f} MB/s in {elapsed:.0f}s)")
+        except (ValueError, IndexError):
+            log(f"[OK]  {name}")
 
     # Detect rate limiting
     if http_code in ("429", "503") or "rate" in result.stderr.lower():
@@ -715,7 +731,6 @@ def download_one(record, attempt=1):
             success_run = 0
             log(f"[INFO] Scaling up → {workers} workers")
 
-    log(f"[OK] {name}")
     return record, "ok"
 
 # ── Main pass ────────────────────────────────────────────────────────────────
