@@ -511,35 +511,87 @@ SKIPPED=0
 
 : > "$TMP_DIR/retry.bin"
 
+# Fast pre-check: verify already-downloaded files in Python and remove them
+# from the manifest so the download loop only sees files that need work.
+python3 - "$TMP_DIR/manifest.bin" "$OUTPUT_DIR" "$TMP_DIR/precheck.txt" <<'PY'
+import sys
+import os
+import hashlib
+
+manifest_path, output_dir, count_file = sys.argv[1], sys.argv[2], sys.argv[3]
+
+with open(manifest_path, "rb") as fh:
+    data = fh.read()
+
+fields = [e.decode("utf-8") for e in data.split(b"\0") if e]
+records = [fields[i:i+5] for i in range(0, len(fields), 5)]
+records = [r for r in records if len(r) == 5]
+
+keep = []
+skipped = 0
+
+for url, name, size, md5, sha1 in records:
+    dest = os.path.join(output_dir, name)
+
+    if not os.path.isfile(dest):
+        keep.append((url, name, size, md5, sha1))
+        continue
+
+    try:
+        local_size = os.path.getsize(dest)
+    except OSError:
+        keep.append((url, name, size, md5, sha1))
+        continue
+
+    if size and local_size != int(size):
+        keep.append((url, name, size, md5, sha1))
+        continue
+
+    verified = False
+    if sha1:
+        h = hashlib.sha1()
+        with open(dest, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        verified = h.hexdigest() == sha1
+    elif md5:
+        h = hashlib.md5()
+        with open(dest, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        verified = h.hexdigest() == md5
+    else:
+        verified = True
+
+    if verified:
+        skipped += 1
+    else:
+        keep.append((url, name, size, md5, sha1))
+
+print(f"[INFO] Pre-check: {skipped} already complete, {len(keep)} to download", file=sys.stderr)
+
+with open(manifest_path, "wb") as fh:
+    for record in keep:
+        for field in record:
+            fh.write(field.encode("utf-8") + b"\0")
+
+with open(count_file, "w") as fh:
+    fh.write(str(skipped))
+PY
+
+SKIPPED=$(cat "$TMP_DIR/precheck.txt")
+TOTAL=0
+SUCCESS=0
+FAILED_FIRST=0
+RETRIED_OK=0
+FAILED_FINAL=0
+
+: > "$TMP_DIR/retry.bin"
+
 download_file() {
     local URL="$1" NAME="$2" SIZE="$3" MD5="$4" SHA1="$5"
     local DEST="$OUTPUT_DIR/$NAME"
     mkdir -p "$(dirname "$DEST")"
-
-    # Skip a complete, verified file.
-    if [[ -f "$DEST" && "$SIZE" =~ ^[0-9]+$ ]]; then
-        local LOCAL_SIZE
-        LOCAL_SIZE="$(stat -c %s "$DEST")"
-
-        if [[ "$LOCAL_SIZE" -eq "$SIZE" ]]; then
-            local VERIFIED=0
-
-            if [[ -n "$SHA1" ]] && command -v sha1sum >/dev/null 2>&1; then
-                echo "$SHA1  $DEST" | sha1sum -c --status && VERIFIED=1
-            elif [[ -n "$MD5" ]] && command -v md5sum >/dev/null 2>&1; then
-                echo "$MD5  $DEST" | md5sum -c --status && VERIFIED=1
-            else
-                VERIFIED=1
-            fi
-
-            if [[ "$VERIFIED" -eq 1 ]]; then
-                echo "[SKIP] Already downloaded (verified)"
-                return 2
-            else
-                echo "[INFO] Checksum mismatch, re-downloading"
-            fi
-        fi
-    fi
 
     if wget \
         --continue \
@@ -584,11 +636,8 @@ while IFS= read -r -d '' URL &&
 
     if [[ $RC -eq 0 ]]; then
         ((SUCCESS+=1))
-    elif [[ $RC -eq 2 ]]; then
-        ((SKIPPED+=1))
     else
         ((FAILED_FIRST+=1))
-        # Save to retry manifest
         for value in "$URL" "$NAME" "$SIZE" "$MD5" "$SHA1"; do
             printf '%s\0' "$value"
         done >> "$TMP_DIR/retry.bin"
@@ -618,7 +667,7 @@ if [[ "$FAILED_FIRST" -gt 0 ]]; then
         download_file "$URL" "$NAME" "$SIZE" "$MD5" "$SHA1" || RC=$?
         RC=${RC:-0}
 
-        if [[ $RC -eq 0 || $RC -eq 2 ]]; then
+        if [[ $RC -eq 0 ]]; then
             ((RETRIED_OK+=1))
         else
             ((FAILED_FINAL+=1))
