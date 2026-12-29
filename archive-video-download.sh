@@ -88,7 +88,7 @@ if [[ ${#POSITIONAL[@]} -ne 2 ]]; then
     exit 1
 fi
 
-for cmd in python3 curl wget; do
+for cmd in python3 curl; do
     command -v "$cmd" >/dev/null || {
         echo "Missing dependency: $cmd" >&2
         exit 1
@@ -586,110 +586,197 @@ with open(count_file, "w") as fh:
 PY
 
 SKIPPED=$(cat "$TMP_DIR/precheck.txt")
-TOTAL=0
-SUCCESS=0
-FAILED_FIRST=0
-RETRIED_OK=0
-FAILED_FINAL=0
 
-: > "$TMP_DIR/retry.bin"
+# Parallel download engine with adaptive concurrency and exponential backoff
+python3 - "$TMP_DIR/manifest.bin" "$OUTPUT_DIR" "$TMP_DIR/dl_result.txt" <<'PY'
+import sys
+import os
+import hashlib
+import subprocess
+import threading
+import time
+import random
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
-download_file() {
-    local URL="$1" NAME="$2" SIZE="$3" MD5="$4" SHA1="$5"
-    local DEST="$OUTPUT_DIR/$NAME"
-    mkdir -p "$(dirname "$DEST")"
+manifest_path, output_dir, result_file = sys.argv[1], sys.argv[2], sys.argv[3]
 
-    if wget \
-        --continue \
-        --tries=5 \
-        --timeout=60 \
-        --waitretry=5 \
-        --progress=bar:force \
-        --output-document="$DEST" \
-        "$URL"; then
+with open(manifest_path, "rb") as fh:
+    data = fh.read()
 
-        local PASS=1
+fields = [e.decode("utf-8") for e in data.split(b"\0") if e]
+records = [tuple(fields[i:i+5]) for i in range(0, len(fields), 5)]
+records = [r for r in records if len(r) == 5]
 
-        if [[ "$SIZE" =~ ^[0-9]+$ ]] &&
-           [[ "$(stat -c %s "$DEST")" -ne "$SIZE" ]]; then
-            echo "[ERROR] Size mismatch"
-            PASS=0
-        elif [[ -n "$SHA1" ]] && command -v sha1sum >/dev/null 2>&1; then
-            echo "$SHA1  $DEST" | sha1sum -c --status || { echo "[ERROR] SHA1 mismatch"; PASS=0; }
-        elif [[ -n "$MD5" ]] && command -v md5sum >/dev/null 2>&1; then
-            echo "$MD5  $DEST" | md5sum -c --status || { echo "[ERROR] MD5 mismatch"; PASS=0; }
-        fi
+if not records:
+    with open(result_file, "w") as fh:
+        fh.write("0 0 0")
+    sys.exit(0)
 
-        [[ "$PASS" -eq 1 ]] && return 0 || return 1
-    else
-        echo "[ERROR] Download failed"
-        return 1
-    fi
-}
+# Concurrency state — shared across threads, protected by a lock
+lock          = threading.Lock()
+workers       = 2          # start conservative
+max_workers   = 4
+success_run   = 0          # consecutive successes since last rate-limit
+scale_after   = 5          # successes needed to increment workers
+backoff       = 0          # seconds to sleep before next dispatch
+backoff_until = 0.0
 
-while IFS= read -r -d '' URL &&
-      IFS= read -r -d '' NAME &&
-      IFS= read -r -d '' SIZE &&
-      IFS= read -r -d '' MD5 &&
-      IFS= read -r -d '' SHA1; do
+success_count = 0
+failed        = []         # records that failed both passes
+retry_queue   = deque()    # records to retry after main pass
 
-    ((TOTAL+=1))
-    echo
-    echo "[$TOTAL] $NAME"
+print_lock = threading.Lock()
 
-    download_file "$URL" "$NAME" "$SIZE" "$MD5" "$SHA1" || RC=$?
-    RC=${RC:-0}
+def log(msg):
+    with print_lock:
+        print(msg, file=sys.stderr, flush=True)
 
-    if [[ $RC -eq 0 ]]; then
-        ((SUCCESS+=1))
-    else
-        ((FAILED_FIRST+=1))
-        for value in "$URL" "$NAME" "$SIZE" "$MD5" "$SHA1"; do
-            printf '%s\0' "$value"
-        done >> "$TMP_DIR/retry.bin"
-    fi
+def verify(dest, size, md5, sha1):
+    if size:
+        try:
+            if os.path.getsize(dest) != int(size):
+                return False
+        except OSError:
+            return False
+    if sha1:
+        h = hashlib.sha1()
+        with open(dest, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest() == sha1
+    if md5:
+        h = hashlib.md5()
+        with open(dest, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest() == md5
+    return True
 
-    sleep $(( RANDOM % 4 + 2 ))
+def download_one(record, attempt=1):
+    global workers, success_run, backoff, backoff_until
 
-done < "$TMP_DIR/manifest.bin"
+    url, name, size, md5, sha1 = record
+    dest = os.path.join(output_dir, name)
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
 
-# Retry pass
-if [[ "$FAILED_FIRST" -gt 0 ]]; then
-    echo
-    echo "======================================"
-    echo " Retrying $FAILED_FIRST failed file(s)"
-    echo "======================================"
-    sleep 10
+    # Honour any active backoff
+    wait = backoff_until - time.monotonic()
+    if wait > 0:
+        time.sleep(wait)
 
-    while IFS= read -r -d '' URL &&
-          IFS= read -r -d '' NAME &&
-          IFS= read -r -d '' SIZE &&
-          IFS= read -r -d '' MD5 &&
-          IFS= read -r -d '' SHA1; do
+    # Random polite delay between 2-5s
+    time.sleep(random.uniform(2, 5))
 
-        echo
-        echo "[RETRY] $NAME"
+    result = subprocess.run(
+        [
+            "curl", "--silent", "--show-error",
+            "--location",
+            "--continue-at", "-",
+            "--retry", "3",
+            "--retry-delay", "5",
+            "--connect-timeout", "30",
+            "--max-time", "3600",
+            "--write-out", "%{http_code}",
+            "--output", dest,
+            url,
+        ],
+        capture_output=True,
+        text=True,
+    )
 
-        download_file "$URL" "$NAME" "$SIZE" "$MD5" "$SHA1" || RC=$?
-        RC=${RC:-0}
+    http_code = result.stdout.strip().split("\n")[-1].strip()
 
-        if [[ $RC -eq 0 ]]; then
-            ((RETRIED_OK+=1))
-        else
-            ((FAILED_FINAL+=1))
-        fi
+    # Detect rate limiting
+    if http_code in ("429", "503") or "rate" in result.stderr.lower():
+        with lock:
+            # Back off exponentially, cap at 5 minutes
+            backoff = min(backoff * 2 if backoff else 15, 300)
+            backoff_until = time.monotonic() + backoff
+            if workers > 1:
+                workers -= 1
+            success_run = 0
+        log(f"[WARN] Rate limited ({http_code}) — backing off {backoff}s, workers → {workers}")
+        return record, "ratelimit"
 
-        sleep $(( RANDOM % 4 + 2 ))
+    if result.returncode != 0 or http_code not in ("", "200", "206"):
+        log(f"[ERROR] {name} — curl exit {result.returncode}, HTTP {http_code}")
+        return record, "fail"
 
-    done < "$TMP_DIR/retry.bin"
-fi
+    if not verify(dest, size, md5, sha1):
+        log(f"[ERROR] {name} — checksum mismatch")
+        return record, "fail"
+
+    with lock:
+        success_run += 1
+        backoff = max(0, backoff - 5)
+        if success_run >= scale_after and workers < max_workers:
+            workers += 1
+            success_run = 0
+            log(f"[INFO] Scaling up → {workers} workers")
+
+    log(f"[OK] {name}")
+    return record, "ok"
+
+# ── Main pass ────────────────────────────────────────────────────────────────
+log(f"[INFO] Starting downloads: {len(records)} file(s), {workers} worker(s) initial")
+
+remaining = list(records)
+while remaining:
+    with lock:
+        w = workers
+
+    batch, remaining = remaining[:w * 4], remaining[w * 4:]
+    # We submit in small batches so worker count changes take effect promptly
+    with ThreadPoolExecutor(max_workers=w) as pool:
+        futures = {pool.submit(download_one, r): r for r in batch}
+        for future in as_completed(futures):
+            record, status = future.result()
+            if status == "ok":
+                pass
+            elif status == "ratelimit":
+                remaining.insert(0, record)   # re-queue at front
+            else:
+                retry_queue.append(record)
+
+# ── Retry pass ───────────────────────────────────────────────────────────────
+if retry_queue:
+    log(f"\n[INFO] Retrying {len(retry_queue)} failed file(s) after 30s pause")
+    time.sleep(30)
+
+    with lock:
+        workers = max(1, workers - 1)   # be more conservative on retry
+
+    retry_list = list(retry_queue)
+    for record in retry_list:
+        _, status = download_one(record, attempt=2)
+        if status == "ok":
+            success_count += 1
+        else:
+            failed.append(record)
+        time.sleep(random.uniform(3, 7))
+
+failed_first  = len(retry_queue)
+retried_ok    = len(retry_queue) - len(failed)
+failed_final  = len(failed)
+downloaded    = len(records) - failed_first
+
+with open(result_file, "w") as fh:
+    fh.write(f"{downloaded} {failed_first} {retried_ok} {failed_final}")
+
+if failed_final:
+    log(f"[WARN] {failed_final} file(s) failed after retry")
+PY
+
+read -r DL_SUCCESS FAILED_FIRST RETRIED_OK FAILED_FINAL < "$TMP_DIR/dl_result.txt"
+TOTAL=$(( DL_SUCCESS + FAILED_FIRST ))
 
 echo
 echo "======================================"
 echo " Download summary"
 echo "======================================"
 echo "Queued:             $TOTAL"
-echo "Downloaded:         $SUCCESS"
+echo "Downloaded:         $DL_SUCCESS"
 echo "Already complete:   $SKIPPED"
 echo "Failed (first pass):$FAILED_FIRST"
 echo "Retried OK:         $RETRIED_OK"

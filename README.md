@@ -25,9 +25,8 @@ A Bash script for bulk-downloading video files from [Internet Archive](https://a
 | Dependency | Purpose |
 |---|---|
 | `bash` 4.0+ | Script runtime |
-| `python3` | Metadata parsing and manifest generation |
-| `curl` | Fetching item metadata from the Archive.org API |
-| `wget` | Downloading files with resume support |
+| `python3` | Metadata parsing, manifest generation, and downloads |
+| `curl` | Fetching metadata and downloading files |
 | `sha1sum` / `md5sum` | Checksum verification (optional but recommended) |
 
 On most Linux distributions these are available by default or via your package manager. On macOS, `wget` and GNU `coreutils` (for `sha1sum` / `md5sum`) can be installed via [Homebrew](https://brew.sh):
