@@ -579,8 +579,8 @@ while IFS= read -r -d '' URL &&
     echo
     echo "[$TOTAL] $NAME"
 
-    download_file "$URL" "$NAME" "$SIZE" "$MD5" "$SHA1"
-    RC=$?
+    download_file "$URL" "$NAME" "$SIZE" "$MD5" "$SHA1" || RC=$?
+    RC=${RC:-0}
 
     if [[ $RC -eq 0 ]]; then
         ((SUCCESS+=1))
@@ -615,8 +615,8 @@ if [[ "$FAILED_FIRST" -gt 0 ]]; then
         echo
         echo "[RETRY] $NAME"
 
-        download_file "$URL" "$NAME" "$SIZE" "$MD5" "$SHA1"
-        RC=$?
+        download_file "$URL" "$NAME" "$SIZE" "$MD5" "$SHA1" || RC=$?
+        RC=${RC:-0}
 
         if [[ $RC -eq 0 || $RC -eq 2 ]]; then
             ((RETRIED_OK+=1))
