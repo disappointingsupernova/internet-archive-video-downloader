@@ -517,6 +517,7 @@ python3 - "$TMP_DIR/manifest.bin" "$OUTPUT_DIR" "$TMP_DIR/precheck.txt" <<'PY'
 import sys
 import os
 import hashlib
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 manifest_path, output_dir, count_file = sys.argv[1], sys.argv[2], sys.argv[3]
 
@@ -527,47 +528,51 @@ fields = [e.decode("utf-8") for e in data.split(b"\0") if e]
 records = [fields[i:i+5] for i in range(0, len(fields), 5)]
 records = [r for r in records if len(r) == 5]
 
-keep = []
-skipped = 0
-
-for i, (url, name, size, md5, sha1) in enumerate(records, 1):
-    print(f"[INFO] Checking {i}/{len(records)}: {name}", file=sys.stderr, end="\r")
+def check(record):
+    url, name, size, md5, sha1 = record
     dest = os.path.join(output_dir, name)
 
     if not os.path.isfile(dest):
-        keep.append((url, name, size, md5, sha1))
-        continue
-
+        return record, False
     try:
         local_size = os.path.getsize(dest)
     except OSError:
-        keep.append((url, name, size, md5, sha1))
-        continue
-
+        return record, False
     if size and local_size != int(size):
-        keep.append((url, name, size, md5, sha1))
-        continue
+        return record, False
 
-    verified = False
     if sha1:
         h = hashlib.sha1()
         with open(dest, "rb") as fh:
             for chunk in iter(lambda: fh.read(1 << 20), b""):
                 h.update(chunk)
-        verified = h.hexdigest() == sha1
+        return record, h.hexdigest() == sha1
     elif md5:
         h = hashlib.md5()
         with open(dest, "rb") as fh:
             for chunk in iter(lambda: fh.read(1 << 20), b""):
                 h.update(chunk)
-        verified = h.hexdigest() == md5
-    else:
-        verified = True
+        return record, h.hexdigest() == md5
+    return record, True
 
-    if verified:
-        skipped += 1
-    else:
-        keep.append((url, name, size, md5, sha1))
+total = len(records)
+completed = 0
+results = {}
+
+with ThreadPoolExecutor(max_workers=8) as pool:
+    futures = {pool.submit(check, r): r for r in records}
+    for future in as_completed(futures):
+        completed += 1
+        record, ok = future.result()
+        results[id(futures[future])] = (record, ok)
+        print(f"[INFO] Checking {completed}/{total}", file=sys.stderr, end="\r")
+
+keep    = [r for r, ok in results.values() if not ok]
+skipped = sum(1 for _, ok in results.values() if ok)
+
+# Preserve original manifest order for keep list
+record_ids = {id(r): r for r in records}
+keep = [r for r in records if not results[id(r)][1]]
 
 print(f"\n[INFO] Pre-check: {skipped} already complete, {len(keep)} to download", file=sys.stderr)
 
