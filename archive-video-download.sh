@@ -588,7 +588,7 @@ PY
 SKIPPED=$(cat "$TMP_DIR/precheck.txt")
 
 # Parallel download engine with adaptive concurrency and exponential backoff
-python3 - "$TMP_DIR/manifest.bin" "$OUTPUT_DIR" "$TMP_DIR/dl_result.txt" <<'PY'
+python3 - "$TMP_DIR/manifest.bin" "$OUTPUT_DIR" "$TMP_DIR/dl_result.txt" "$TMP_DIR/progress" <<'PY'
 import sys
 import os
 import hashlib
@@ -599,7 +599,8 @@ import random
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-manifest_path, output_dir, result_file = sys.argv[1], sys.argv[2], sys.argv[3]
+manifest_path, output_dir, result_file, progress_dir = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+os.makedirs(progress_dir, exist_ok=True)
 
 with open(manifest_path, "rb") as fh:
     data = fh.read()
@@ -610,27 +611,78 @@ records = [r for r in records if len(r) == 5]
 
 if not records:
     with open(result_file, "w") as fh:
-        fh.write("0 0 0")
+        fh.write("0 0 0 0")
     sys.exit(0)
 
-# Concurrency state — shared across threads, protected by a lock
 lock          = threading.Lock()
-workers       = 2          # start conservative
+workers       = 2
 max_workers   = 4
-success_run   = 0          # consecutive successes since last rate-limit
-scale_after   = 5          # successes needed to increment workers
-backoff       = 0          # seconds to sleep before next dispatch
+success_run   = 0
+scale_after   = 5
+backoff       = 0
 backoff_until = 0.0
+failed        = []
+retry_queue   = deque()
 
-success_count = 0
-failed        = []         # records that failed both passes
-retry_queue   = deque()    # records to retry after main pass
+# Scrolling log lines and active slot tracking
+log_lock     = threading.Lock()
+log_lines    = []          # completed lines to print above the live block
+active       = {}          # slot_id -> display string
+active_lock  = threading.Lock()
+stop_display = threading.Event()
+total_files  = len(records)
+done_count   = 0
 
-print_lock = threading.Lock()
+def fmt_bar(done, total, width=20):
+    if not total:
+        return "[" + "-" * width + "]  ?%"
+    frac = min(done / total, 1.0)
+    filled = int(frac * width)
+    bar = "=" * filled + ">" + " " * (width - filled - 1)
+    return f"[{bar}] {frac*100:3.0f}%"
 
-def log(msg):
-    with print_lock:
-        print(msg, file=sys.stderr, flush=True)
+def fmt_size(b):
+    if b >= 1_073_741_824: return f"{b/1_073_741_824:.1f} GB"
+    if b >= 1_048_576:     return f"{b/1_048_576:.1f} MB"
+    if b >= 1024:          return f"{b/1024:.1f} KB"
+    return f"{b} B"
+
+def redraw():
+    """Redraw the live progress block in place."""
+    with active_lock:
+        slots = list(active.items())
+    with log_lock:
+        new_lines = log_lines[:]
+        log_lines.clear()
+
+    # Print any newly completed lines (scroll up)
+    for line in new_lines:
+        sys.stderr.write(line + "\n")
+
+    # Erase previous live block and redraw
+    n = getattr(redraw, "_last_lines", 0)
+    if n:
+        sys.stderr.write(f"\033[{n}A\033[J")
+
+    live = []
+    for _, text in sorted(slots):
+        live.append(text)
+
+    if live:
+        sys.stderr.write("\n".join(live) + "\n")
+
+    redraw._last_lines = len(live)
+    sys.stderr.flush()
+
+def display_thread():
+    while not stop_display.is_set():
+        redraw()
+        time.sleep(1)
+    redraw()  # final redraw to clear
+
+def log_done(msg):
+    with log_lock:
+        log_lines.append(msg)
 
 def verify(dest, size, md5, sha1):
     if size:
@@ -653,22 +705,64 @@ def verify(dest, size, md5, sha1):
         return h.hexdigest() == md5
     return True
 
+_slot_counter = 0
+_slot_lock    = threading.Lock()
+
+def next_slot():
+    global _slot_counter
+    with _slot_lock:
+        _slot_counter += 1
+        return _slot_counter
+
 def download_one(record, attempt=1):
-    global workers, success_run, backoff, backoff_until
+    global workers, success_run, backoff, backoff_until, done_count
 
     url, name, size, md5, sha1 = record
     dest = os.path.join(output_dir, name)
     os.makedirs(os.path.dirname(dest), exist_ok=True)
+    label = os.path.basename(name)
+    slot  = next_slot()
 
-    # Honour any active backoff
     wait = backoff_until - time.monotonic()
     if wait > 0:
+        with active_lock:
+            active[slot] = f"  [WAIT] {label} (backoff {wait:.0f}s)"
         time.sleep(wait)
 
-    # Random polite delay between 2-5s
     time.sleep(random.uniform(2, 5))
 
-    log(f"[DL]  {name}")
+    # Progress file curl will append to every ~1s via --write-out with stderr
+    # We track progress by polling the dest file size vs expected size
+    expected = int(size) if size else 0
+    start_size = os.path.getsize(dest) if os.path.isfile(dest) else 0
+    start_time = time.monotonic()
+
+    with active_lock:
+        active[slot] = f"  [DL]   {label}  starting..."
+
+    # Progress polling thread
+    poll_stop = threading.Event()
+    def poll():
+        while not poll_stop.is_set():
+            try:
+                current = os.path.getsize(dest) if os.path.isfile(dest) else start_size
+                elapsed = time.monotonic() - start_time
+                delta   = current - start_size
+                speed   = delta / elapsed if elapsed > 0 else 0
+                bar     = fmt_bar(current, expected)
+                eta_s   = int((expected - current) / speed) if speed > 0 and expected > current else 0
+                eta     = f"ETA {eta_s}s" if eta_s > 0 else "    "
+                with active_lock:
+                    active[slot] = (f"  [DL]   {label}  "
+                                    f"{bar}  "
+                                    f"{fmt_size(current)}/{fmt_size(expected)}  "
+                                    f"{fmt_size(int(speed))}/s  {eta}")
+            except OSError:
+                pass
+            time.sleep(1)
+
+    poller = threading.Thread(target=poll, daemon=True)
+    poller.start()
 
     result = subprocess.run(
         [
@@ -688,39 +782,35 @@ def download_one(record, attempt=1):
         text=True,
     )
 
+    poll_stop.set()
+    poller.join()
+    with active_lock:
+        active.pop(slot, None)
+
     last_line = result.stdout.strip().split("\n")[-1].strip()
-    parts = last_line.split()
+    parts     = last_line.split()
     http_code = parts[0] if parts else ""
 
-    if result.returncode == 0 and http_code in ("", "200", "206"):
-        try:
-            size_dl  = int(float(parts[1])) if len(parts) > 1 else 0
-            speed    = int(float(parts[2])) if len(parts) > 2 else 0
-            elapsed  = float(parts[3])      if len(parts) > 3 else 0
-            size_mb  = size_dl / 1_048_576
-            speed_mb = speed   / 1_048_576
-            log(f"[OK]  {name} ({size_mb:.1f} MB @ {speed_mb:.1f} MB/s in {elapsed:.0f}s)")
-        except (ValueError, IndexError):
-            log(f"[OK]  {name}")
+    with lock:
+        done_count += 1
+        dc = done_count
 
-    # Detect rate limiting
     if http_code in ("429", "503") or "rate" in result.stderr.lower():
         with lock:
-            # Back off exponentially, cap at 5 minutes
             backoff = min(backoff * 2 if backoff else 15, 300)
             backoff_until = time.monotonic() + backoff
             if workers > 1:
                 workers -= 1
             success_run = 0
-        log(f"[WARN] Rate limited ({http_code}) — backing off {backoff}s, workers → {workers}")
+        log_done(f"[WARN] Rate limited ({http_code}) — backing off {backoff}s, workers → {workers}")
         return record, "ratelimit"
 
     if result.returncode != 0 or http_code not in ("", "200", "206"):
-        log(f"[ERROR] {name} — curl exit {result.returncode}, HTTP {http_code}")
+        log_done(f"[ERROR] {name} — curl exit {result.returncode}, HTTP {http_code}")
         return record, "fail"
 
     if not verify(dest, size, md5, sha1):
-        log(f"[ERROR] {name} — checksum mismatch")
+        log_done(f"[ERROR] {name} — checksum mismatch")
         return record, "fail"
 
     with lock:
@@ -729,58 +819,64 @@ def download_one(record, attempt=1):
         if success_run >= scale_after and workers < max_workers:
             workers += 1
             success_run = 0
-            log(f"[INFO] Scaling up → {workers} workers")
+            log_done(f"[INFO] Scaling up → {workers} workers")
+
+    try:
+        size_dl  = int(float(parts[1])) if len(parts) > 1 else 0
+        speed    = int(float(parts[2])) if len(parts) > 2 else 0
+        elapsed  = float(parts[3])      if len(parts) > 3 else 0
+        log_done(f"[OK]  {name} ({fmt_size(size_dl)} @ {fmt_size(speed)}/s in {elapsed:.0f}s)  [{dc}/{total_files}]")
+    except (ValueError, IndexError):
+        log_done(f"[OK]  {name}  [{dc}/{total_files}]")
 
     return record, "ok"
 
-# ── Main pass ────────────────────────────────────────────────────────────────
-log(f"[INFO] Starting downloads: {len(records)} file(s), {workers} worker(s) initial")
+# ── Start display thread ──────────────────────────────────────────────────────
+dt = threading.Thread(target=display_thread, daemon=True)
+dt.start()
 
+log_done(f"[INFO] Starting downloads: {total_files} file(s), {workers} worker(s) initial")
+
+# ── Main pass ─────────────────────────────────────────────────────────────────
 remaining = list(records)
 while remaining:
     with lock:
         w = workers
-
     batch, remaining = remaining[:w * 4], remaining[w * 4:]
-    # We submit in small batches so worker count changes take effect promptly
     with ThreadPoolExecutor(max_workers=w) as pool:
         futures = {pool.submit(download_one, r): r for r in batch}
         for future in as_completed(futures):
             record, status = future.result()
-            if status == "ok":
-                pass
-            elif status == "ratelimit":
-                remaining.insert(0, record)   # re-queue at front
-            else:
+            if status == "ratelimit":
+                remaining.insert(0, record)
+            elif status != "ok":
                 retry_queue.append(record)
 
-# ── Retry pass ───────────────────────────────────────────────────────────────
+# ── Retry pass ────────────────────────────────────────────────────────────────
 if retry_queue:
-    log(f"\n[INFO] Retrying {len(retry_queue)} failed file(s) after 30s pause")
+    log_done(f"[INFO] Retrying {len(retry_queue)} failed file(s) after 30s pause")
     time.sleep(30)
-
     with lock:
-        workers = max(1, workers - 1)   # be more conservative on retry
-
-    retry_list = list(retry_queue)
-    for record in retry_list:
+        workers = max(1, workers - 1)
+    for record in list(retry_queue):
         _, status = download_one(record, attempt=2)
-        if status == "ok":
-            success_count += 1
-        else:
+        if status != "ok":
             failed.append(record)
         time.sleep(random.uniform(3, 7))
 
-failed_first  = len(retry_queue)
-retried_ok    = len(retry_queue) - len(failed)
-failed_final  = len(failed)
-downloaded    = len(records) - failed_first
+stop_display.set()
+dt.join()
+
+failed_first = len(retry_queue)
+retried_ok   = failed_first - len(failed)
+failed_final = len(failed)
+downloaded   = total_files - failed_first
 
 with open(result_file, "w") as fh:
     fh.write(f"{downloaded} {failed_first} {retried_ok} {failed_final}")
 
 if failed_final:
-    log(f"[WARN] {failed_final} file(s) failed after retry")
+    sys.stderr.write(f"[WARN] {failed_final} file(s) failed after retry\n")
 PY
 
 read -r DL_SUCCESS FAILED_FIRST RETRIED_OK FAILED_FINAL < "$TMP_DIR/dl_result.txt"
