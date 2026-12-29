@@ -629,7 +629,8 @@ stop_display = threading.Event()
 total_files  = len(records)
 done_count   = 0
 
-TERM_WIDTH = 100
+import shutil
+TERM_WIDTH = shutil.get_terminal_size((120, 24)).columns
 
 def fmt_bar(done, total, width=24):
     if not total:
