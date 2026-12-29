@@ -615,7 +615,7 @@ if not records:
     sys.exit(0)
 
 lock          = threading.Lock()
-workers       = 2
+workers       = 3
 max_workers   = 4
 success_run   = 0
 scale_after   = 5
