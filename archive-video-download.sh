@@ -530,7 +530,8 @@ records = [r for r in records if len(r) == 5]
 keep = []
 skipped = 0
 
-for url, name, size, md5, sha1 in records:
+for i, (url, name, size, md5, sha1) in enumerate(records, 1):
+    print(f"[INFO] Checking {i}/{len(records)}: {name}", file=sys.stderr, end="\r")
     dest = os.path.join(output_dir, name)
 
     if not os.path.isfile(dest):
@@ -568,7 +569,7 @@ for url, name, size, md5, sha1 in records:
     else:
         keep.append((url, name, size, md5, sha1))
 
-print(f"[INFO] Pre-check: {skipped} already complete, {len(keep)} to download", file=sys.stderr)
+print(f"\n[INFO] Pre-check: {skipped} already complete, {len(keep)} to download", file=sys.stderr)
 
 with open(manifest_path, "wb") as fh:
     for record in keep:
