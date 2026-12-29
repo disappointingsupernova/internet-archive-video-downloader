@@ -525,7 +525,7 @@ with open(manifest_path, "rb") as fh:
     data = fh.read()
 
 fields = [e.decode("utf-8") for e in data.split(b"\0") if e]
-records = [fields[i:i+5] for i in range(0, len(fields), 5)]
+records = [tuple(fields[i:i+5]) for i in range(0, len(fields), 5)]
 records = [r for r in records if len(r) == 5]
 
 def check(record):
@@ -533,48 +533,45 @@ def check(record):
     dest = os.path.join(output_dir, name)
 
     if not os.path.isfile(dest):
-        return record, False
+        return record, "missing"
     try:
         local_size = os.path.getsize(dest)
     except OSError:
-        return record, False
+        return record, "missing"
     if size and local_size != int(size):
-        return record, False
-
+        return record, "incomplete"
     if sha1:
         h = hashlib.sha1()
         with open(dest, "rb") as fh:
             for chunk in iter(lambda: fh.read(1 << 20), b""):
                 h.update(chunk)
-        return record, h.hexdigest() == sha1
-    elif md5:
+        return record, "complete" if h.hexdigest() == sha1 else "incomplete"
+    if md5:
         h = hashlib.md5()
         with open(dest, "rb") as fh:
             for chunk in iter(lambda: fh.read(1 << 20), b""):
                 h.update(chunk)
-        return record, h.hexdigest() == md5
-    return record, True
+        return record, "complete" if h.hexdigest() == md5 else "incomplete"
+    return record, "complete"
 
-total = len(records)
+total     = len(records)
 completed = 0
-results = {}
+results   = {}
 
 with ThreadPoolExecutor(max_workers=8) as pool:
     futures = {pool.submit(check, r): r for r in records}
     for future in as_completed(futures):
         completed += 1
-        record, ok = future.result()
-        results[id(futures[future])] = (record, ok)
+        record, status = future.result()
+        results[id(futures[future])] = (record, status)
         print(f"[INFO] Checking {completed}/{total}", file=sys.stderr, end="\r")
 
-keep    = [r for r, ok in results.values() if not ok]
-skipped = sum(1 for _, ok in results.values() if ok)
+complete   = sum(1 for _, s in results.values() if s == "complete")
+incomplete = sum(1 for _, s in results.values() if s == "incomplete")
+missing    = sum(1 for _, s in results.values() if s == "missing")
+keep       = [r for r in records if results[id(r)][1] != "complete"]
 
-# Preserve original manifest order for keep list
-record_ids = {id(r): r for r in records}
-keep = [r for r in records if not results[id(r)][1]]
-
-print(f"\n[INFO] Pre-check: {skipped} already complete, {len(keep)} to download", file=sys.stderr)
+print(f"\n[INFO] Pre-check: {complete} complete, {incomplete} incomplete/corrupt, {missing} missing", file=sys.stderr)
 
 with open(manifest_path, "wb") as fh:
     for record in keep:
@@ -582,7 +579,7 @@ with open(manifest_path, "wb") as fh:
             fh.write(field.encode("utf-8") + b"\0")
 
 with open(count_file, "w") as fh:
-    fh.write(str(skipped))
+    fh.write(str(complete))
 PY
 
 SKIPPED=$(cat "$TMP_DIR/precheck.txt")
