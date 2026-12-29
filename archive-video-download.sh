@@ -585,7 +585,7 @@ PY
 SKIPPED=$(cat "$TMP_DIR/precheck.txt")
 
 # Parallel download engine with adaptive concurrency and exponential backoff
-python3 - "$TMP_DIR/manifest.bin" "$OUTPUT_DIR" "$TMP_DIR/dl_result.txt" "$TMP_DIR/progress" <<'PY'
+python3 - "$TMP_DIR/manifest.bin" "$OUTPUT_DIR" "$TMP_DIR/dl_result.txt" <<'PY'
 import sys
 import os
 import hashlib
@@ -596,8 +596,7 @@ import random
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-manifest_path, output_dir, result_file, progress_dir = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
-os.makedirs(progress_dir, exist_ok=True)
+manifest_path, output_dir, result_file = sys.argv[1], sys.argv[2], sys.argv[3]
 
 with open(manifest_path, "rb") as fh:
     data = fh.read()
@@ -630,41 +629,46 @@ stop_display = threading.Event()
 total_files  = len(records)
 done_count   = 0
 
-def fmt_bar(done, total, width=20):
+TERM_WIDTH = 100
+
+def fmt_bar(done, total, width=24):
     if not total:
-        return "[" + "-" * width + "]  ?%"
-    frac = min(done / total, 1.0)
+        return "[" + "-" * width + "]   ?%"
+    frac  = min(done / total, 1.0)
     filled = int(frac * width)
-    bar = "=" * filled + ">" + " " * (width - filled - 1)
+    filled = min(filled, width)
+    empty  = width - filled
+    bar    = "=" * filled + ("" if filled == width else ">") + " " * (empty - (0 if filled == width else 1))
     return f"[{bar}] {frac*100:3.0f}%"
 
 def fmt_size(b):
-    if b >= 1_073_741_824: return f"{b/1_073_741_824:.1f} GB"
-    if b >= 1_048_576:     return f"{b/1_048_576:.1f} MB"
-    if b >= 1024:          return f"{b/1024:.1f} KB"
-    return f"{b} B"
+    if b >= 1_073_741_824: return f"{b/1_073_741_824:.1f}GB"
+    if b >= 1_048_576:     return f"{b/1_048_576:.1f}MB"
+    if b >= 1024:          return f"{b/1024:.1f}KB"
+    return f"{b}B"
+
+def truncate(s, n):
+    return s if len(s) <= n else s[:n-1] + "…"
 
 def redraw():
-    """Flush completed lines then redraw the live block below them."""
+    """Erase live block, flush completed lines, redraw live block."""
     with log_lock:
         new_lines = log_lines[:]
         log_lines.clear()
     with active_lock:
         slots = list(active.items())
 
-    # Move up to erase only the previous live block
     n = getattr(redraw, "_last_lines", 0)
     if n:
+        # Move up past live block and erase to end of screen
         sys.stderr.write(f"\033[{n}A\033[J")
 
-    # Print completed/info lines so they scroll into history
     for line in new_lines:
         sys.stderr.write(line + "\n")
 
-    # Redraw live block at the bottom
     live = [text for _, text in sorted(slots)]
-    if live:
-        sys.stderr.write("\n".join(live) + "\n")
+    for line in live:
+        sys.stderr.write(truncate(line, TERM_WIDTH) + "\n")
 
     redraw._last_lines = len(live)
     sys.stderr.flush()
@@ -672,8 +676,11 @@ def redraw():
 def display_thread():
     while not stop_display.is_set():
         redraw()
-        time.sleep(1)
-    redraw()  # final redraw to clear
+        time.sleep(0.5)
+    # Flush any remaining log lines and clear live block
+    with active_lock:
+        active.clear()
+    redraw()
 
 def log_done(msg):
     with log_lock:
@@ -735,20 +742,28 @@ def download_one(record, attempt=1):
     with active_lock:
         active[slot] = f"  [DL]   {label}  starting..."
 
-    # Progress polling thread
-    poll_stop = threading.Event()
+    poll_stop  = threading.Event()
     def poll():
+        samples = []  # (time, bytes) rolling window for speed
         while not poll_stop.is_set():
             try:
+                now     = time.monotonic()
                 current = os.path.getsize(dest) if os.path.isfile(dest) else start_size
-                elapsed = time.monotonic() - start_time
-                delta   = current - start_size
-                speed   = delta / elapsed if elapsed > 0 else 0
-                bar     = fmt_bar(current, expected)
-                eta_s   = int((expected - current) / speed) if speed > 0 and expected > current else 0
-                eta     = f"ETA {eta_s}s" if eta_s > 0 else "    "
+                samples.append((now, current))
+                # Keep only last 5 seconds of samples
+                samples = [(t, b) for t, b in samples if now - t <= 5]
+                if len(samples) >= 2:
+                    dt    = samples[-1][0] - samples[0][0]
+                    db    = samples[-1][1] - samples[0][1]
+                    speed = db / dt if dt > 0 else 0
+                else:
+                    speed = 0
+                bar   = fmt_bar(current, expected)
+                eta_s = int((expected - current) / speed) if speed > 0 and expected > current else 0
+                eta   = f"ETA {eta_s}s" if eta_s > 0 else ""
+                label_w = 40
                 with active_lock:
-                    active[slot] = (f"  [DL]   {label}  "
+                    active[slot] = (f"  [DL] {truncate(label, label_w):<{label_w}}  "
                                     f"{bar}  "
                                     f"{fmt_size(current)}/{fmt_size(expected)}  "
                                     f"{fmt_size(int(speed))}/s  {eta}")
@@ -758,7 +773,7 @@ def download_one(record, attempt=1):
                     break
             except OSError:
                 pass
-            time.sleep(1)
+            time.sleep(0.5)
 
     poller = threading.Thread(target=poll, daemon=True)
     poller.start()
