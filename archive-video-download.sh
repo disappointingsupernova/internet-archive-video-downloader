@@ -484,6 +484,87 @@ if [[ -n "$SUBDIR" ]]; then
     fi
 fi
 
+# Detect directory components with extra data (years, parentheticals) and offer to clean them.
+python3 - "$TMP_DIR/manifest.bin" "$TMP_DIR/dirclean.txt" <<'PY'
+import sys
+import re
+from pathlib import PurePosixPath
+
+manifest_path, preview_path = sys.argv[1], sys.argv[2]
+
+with open(manifest_path, "rb") as fh:
+    data = fh.read()
+
+fields  = [e.decode("utf-8") for e in data.split(b"\0") if e]
+records = [tuple(fields[i:i+5]) for i in range(0, len(fields), 5)]
+records = [r for r in records if len(r) == 5]
+
+# Collect unique directory components across all local paths (field index 1)
+dirs = set()
+for url, name, size, md5, sha1 in records:
+    parts = PurePosixPath(name).parts[:-1]  # exclude filename
+    for p in parts:
+        dirs.add(p)
+
+# A dir is "dirty" if it contains a parenthetical or a standalone 4-digit year
+dirty_re = re.compile(r"\s*\(.*?\)|\s+\d{4}(?:-\d{2,4})?$")
+renames = {}
+for d in sorted(dirs):
+    cleaned = dirty_re.sub("", d).strip()
+    if cleaned != d:
+        renames[d] = cleaned
+
+with open(preview_path, "w", encoding="utf-8") as fh:
+    for old, new in sorted(renames.items()):
+        fh.write(f"{old}\t{new}\n")
+PY
+
+if [[ -s "$TMP_DIR/dirclean.txt" ]]; then
+    echo
+    echo "[INFO] Directory names with extra data detected:"
+    while IFS=$'\t' read -r OLD NEW; do
+        echo "       '$OLD'  →  '$NEW'"
+    done < "$TMP_DIR/dirclean.txt"
+    printf "       Clean directory names? [Y/n] "
+    read -r REPLY </dev/tty
+
+    if [[ ! "$REPLY" =~ ^[Nn]$ ]]; then
+        # Rewrite manifest with cleaned directory names
+        python3 - "$TMP_DIR/manifest.bin" "$TMP_DIR/dirclean.txt" <<'PY'
+import sys
+import re
+from pathlib import PurePosixPath
+
+manifest_path, renames_path = sys.argv[1], sys.argv[2]
+
+renames = {}
+with open(renames_path, encoding="utf-8") as fh:
+    for line in fh:
+        old, new = line.rstrip("\n").split("\t", 1)
+        renames[old] = new
+
+def clean_path(name):
+    parts = list(PurePosixPath(name).parts)
+    parts[:-1] = [renames.get(p, p) for p in parts[:-1]]
+    return "/".join(parts)
+
+with open(manifest_path, "rb") as fh:
+    data = fh.read()
+
+fields  = [e.decode("utf-8") for e in data.split(b"\0") if e]
+records = [tuple(fields[i:i+5]) for i in range(0, len(fields), 5)]
+records = [r for r in records if len(r) == 5]
+
+with open(manifest_path, "wb") as fh:
+    for url, name, size, md5, sha1 in records:
+        cleaned = clean_path(name)
+        for value in (url, cleaned, size, md5, sha1):
+            fh.write(value.encode("utf-8") + b"\0")
+PY
+        echo "[INFO] Directory names cleaned"
+    fi
+fi
+
 # If --one-per-video wasn't set and multiple formats exist, prompt.
 if [[ "$ONE_PER_VIDEO" -eq 0 && -f "$TMP_DIR/multi_count" ]]; then
     MULTI_COUNT="$(cat "$TMP_DIR/multi_count")"
