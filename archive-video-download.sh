@@ -645,26 +645,24 @@ def fmt_size(b):
     return f"{b} B"
 
 def redraw():
-    """Redraw the live progress block in place."""
-    with active_lock:
-        slots = list(active.items())
+    """Flush completed lines then redraw the live block below them."""
     with log_lock:
         new_lines = log_lines[:]
         log_lines.clear()
+    with active_lock:
+        slots = list(active.items())
 
-    # Print any newly completed lines (scroll up)
-    for line in new_lines:
-        sys.stderr.write(line + "\n")
-
-    # Erase previous live block and redraw
+    # Move up to erase only the previous live block
     n = getattr(redraw, "_last_lines", 0)
     if n:
         sys.stderr.write(f"\033[{n}A\033[J")
 
-    live = []
-    for _, text in sorted(slots):
-        live.append(text)
+    # Print completed/info lines so they scroll into history
+    for line in new_lines:
+        sys.stderr.write(line + "\n")
 
+    # Redraw live block at the bottom
+    live = [text for _, text in sorted(slots)]
     if live:
         sys.stderr.write("\n".join(live) + "\n")
 
